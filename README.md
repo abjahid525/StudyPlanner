@@ -1,66 +1,100 @@
 # Study Planner
 
-Study Planner is a focused task management app for organizing study goals. An Express API stores tasks in SQLite, while browser `localStorage` keeps the theme preference and supports one-time migration of older local tasks.
+A full-stack study task planner built with a responsive vanilla-JS frontend, an Express API, and SQLite persistence.
 
-[![Study Planner CI](https://github.com/abjahid525/StudyPlanner/actions/workflows/ci.yml/badge.svg)](https://github.com/abjahid525/StudyPlanner/actions/workflows/ci.yml)
+**Status:** Core portfolio milestone complete. Public hosting is not configured yet.
 
 ## Features
 
-- Create, edit, delete, and complete tasks
-- Search tasks by title or note
-- Filter all, active, and completed tasks
-- Assign a due date and priority
-- Organize tasks by subject
-- Set estimated study duration for each task
-- Sort by creation date, due date, or priority
-- Filter tasks by today or upcoming due dates
-- Highlight overdue active tasks
-- Confirm destructive deletions
-- Progress summary with completion percentage
-- Track today's and overdue task counts
-- Track total planned study time
-- Export and import JSON backups
-- Switch between light and dark themes
-- Browser-local persistence with `localStorage`
-- SQLite-backed task API with create, read, update, and delete operations
-- One-time migration of existing browser tasks into SQLite
-- Express health endpoint and automated API/database tests
+- Create, edit, complete, search, filter, sort, and delete study tasks
+- Subjects, due dates, priorities, and estimated study durations
+- Progress, daily, overdue, and planned study-time summaries
+- Private accounts with scrypt-hashed passwords and expiring HttpOnly sessions
+- Per-account task isolation
+- One-time migration of older browser and anonymous database tasks
+- JSON task backup and restore
+- Light/dark themes
+- Docker Compose deployment with persistent SQLite volume
 
-## Technology
+## Requirements
 
-- HTML, CSS, and vanilla JavaScript
-- Node.js and Express
-- SQLite via the portable `sql.js` WebAssembly runtime
-- Browser `localStorage` for theme preference and legacy task migration
-- GitHub Actions
+- Node.js 18 or newer
+- Docker Desktop for the containerized setup
 
 ## Run locally
-
-Requirements: Node.js 18 or newer.
 
 ```powershell
 npm install
 npm start
 ```
 
-Open [http://localhost:3001](http://localhost:3001).
+Open [http://localhost:3001](http://localhost:3001), create an account, and add tasks. Passwords must be at least 12 characters.
 
-For development with automatic restarts:
+For automatic restarts during development:
 
 ```powershell
 npm run dev
 ```
 
-## Verification
+Tasks are stored in `data/study-planner.sqlite`. Older local tasks are imported into the signed-in account on first login. If the existing database contains anonymous tasks, the first account created claims those records; later accounts cannot access them.
 
-Run the same smoke test used by GitHub Actions:
+## API reference
+
+All task routes require the session cookie set by registration or login. Responses containing account or task data are marked `Cache-Control: no-store`.
+
+| Method | Route | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | Public health check |
+| `POST` | `/api/auth/register` | Create an account and sign in |
+| `POST` | `/api/auth/login` | Sign in |
+| `GET` | `/api/auth/me` | Get the current account |
+| `POST` | `/api/auth/logout` | Revoke the current session |
+| `GET` | `/api/tasks` | List the signed-in account's tasks |
+| `POST` | `/api/tasks` | Create a task |
+| `PUT` | `/api/tasks/:id` | Update a task |
+| `DELETE` | `/api/tasks/:id` | Delete a task |
+| `POST` | `/api/tasks/import` | Replace the signed-in account's task list from a validated backup |
+| `POST` | `/api/tasks/migrate` | Merge validated legacy tasks without replacing existing tasks |
+
+Example registration and task creation:
+
+```bash
+curl -i -c cookies.txt \
+  -H "Content-Type: application/json" \
+  -d '{"email":"student@example.com","password":"a-long-demo-password"}' \
+  http://localhost:3001/api/auth/register
+
+curl -i -b cookies.txt \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Review algorithms","priority":"high","subject":"dsa","duration":60}' \
+  http://localhost:3001/api/tasks
+```
+
+Task fields: `title` (1-100 characters), `description` (up to 180 characters), `dueDate` (`YYYY-MM-DD` or empty), `priority` (`low`, `medium`, `high`), `subject` (1-40 characters), `duration` (30, 60, 90, 120, or 180 minutes), and `completed` (boolean).
+
+## Docker deployment
+
+The Compose setup stores the SQLite database in a named volume so data survives container restarts:
+
+```powershell
+docker compose up --build
+```
+
+Open [http://localhost:3001](http://localhost:3001). The Compose default allows cookies over local HTTP. For a public deployment behind HTTPS, set `COOKIE_SECURE=true` and terminate TLS at the hosting platform or reverse proxy. Keep the persistent `/data` volume attached to the service.
+
+This repository includes a containerized deployment setup, but it is not currently deployed to a public hosting provider.
+
+## Verification
 
 ```powershell
 npm test
+npm audit
 ```
 
-The tests start the API on an isolated local port, verify health and frontend delivery, exercise task CRUD and import validation, and confirm data survives closing and reopening the SQLite database.
+Tests cover account registration/login/logout, task API validation, account isolation, legacy database migration, and SQLite persistence. GitHub Actions runs the checks on Node.js 18 and 22.
 
-## Data and limitations
+## Security and project status
 
-Tasks are stored in the local SQLite file at `data/study-planner.sqlite`; theme preferences remain in the current browser. JSON export/import provides a manual task backup. The app does not yet have accounts or multi-user access, so the local database is shared by this running instance.
+Passwords are stored as scrypt hashes. Session tokens are random, stored as hashes in SQLite, and sent in `HttpOnly`, `SameSite=Strict` cookies. Authentication endpoints are rate-limited. For public HTTPS hosting, set `COOKIE_SECURE=true`; do not expose the app over plain HTTP with that setting disabled.
+
+The application and persistent Docker deployment configuration are ready. It has not yet been deployed to a public hosting provider, and it does not yet include email verification or password recovery.

@@ -1,10 +1,11 @@
 const STORAGE_KEY = 'study-planner-tasks-v1';
 const THEME_KEY = 'study-planner-theme-v1';
-const MIGRATION_KEY = 'study-planner-api-migrated-v1';
+const MIGRATION_KEY = 'study-planner-user-migrated-v1';
 const PRIORITY_ORDER = { high: 0, medium: 1, low: 2 };
 
 const state = {
   tasks: [],
+  user: null,
   loading: true,
   loadError: false,
   filter: 'all',
@@ -15,6 +16,18 @@ const state = {
 };
 
 const elements = {
+  appShell: document.getElementById('app-shell'),
+  authPanel: document.getElementById('auth-panel'),
+  authForm: document.getElementById('auth-form'),
+  authEmail: document.getElementById('auth-email'),
+  authPassword: document.getElementById('auth-password'),
+  authHeading: document.getElementById('auth-heading'),
+  authSubmit: document.getElementById('auth-submit'),
+  authError: document.getElementById('auth-error'),
+  authSwitchCopy: document.getElementById('auth-switch-copy'),
+  authModeToggle: document.getElementById('auth-mode-toggle'),
+  currentUser: document.getElementById('current-user'),
+  logoutButton: document.getElementById('logout-button'),
   form: document.getElementById('task-form'),
   taskId: document.getElementById('task-id'),
   title: document.getElementById('task-title'),
@@ -65,28 +78,50 @@ function loadTasks() {
 async function apiRequest(url, options = {}) {
   const response = await fetch(url, {
     ...options,
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...options.headers }
   });
   if (response.status === 204) return null;
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(result.error || `Request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
-async function initializeTasks() {
+function showAuth() {
+  state.user = null;
+  state.tasks = [];
+  elements.appShell.classList.add('hidden');
+  elements.authPanel.classList.remove('hidden');
+}
+
+function showPlanner(user) {
+  state.user = user;
+  state.tasks = [];
+  elements.currentUser.textContent = user.email;
+  elements.authPanel.classList.add('hidden');
+  elements.appShell.classList.remove('hidden');
+}
+
+async function loadTasksForUser() {
+  state.loading = true;
+  state.loadError = false;
+  render();
   try {
     let tasks = await apiRequest('/api/tasks');
-    if (!localStorage.getItem(MIGRATION_KEY)) {
-      if (tasks.length === 0) {
-        const legacyTasks = loadTasks();
-        if (legacyTasks.length > 0) {
-          tasks = await apiRequest('/api/tasks/import', {
-            method: 'POST',
-            body: JSON.stringify(legacyTasks)
-          });
-        }
+    const migrationKey = `${MIGRATION_KEY}:${state.user.id}`;
+    if (!localStorage.getItem(migrationKey)) {
+      const legacyTasks = loadTasks();
+      if (legacyTasks.length > 0) {
+        tasks = await apiRequest('/api/tasks/migrate', {
+          method: 'POST',
+          body: JSON.stringify(legacyTasks)
+        });
       }
-      localStorage.setItem(MIGRATION_KEY, 'true');
+      localStorage.setItem(migrationKey, 'true');
       localStorage.removeItem(STORAGE_KEY);
     }
     state.tasks = tasks;
@@ -97,6 +132,26 @@ async function initializeTasks() {
   } finally {
     state.loading = false;
     render();
+  }
+}
+
+async function initializeApp() {
+  try {
+    const { user } = await apiRequest('/api/auth/me');
+    if (!user) {
+      showAuth();
+      return;
+    }
+    showPlanner(user);
+    await loadTasksForUser();
+  } catch (error) {
+    if (error.status === 401) {
+      showAuth();
+      return;
+    }
+    showAuth();
+    elements.authError.textContent = `Could not connect: ${error.message}`;
+    elements.authError.classList.remove('hidden');
   }
 }
 
@@ -261,6 +316,58 @@ function showToast(message) {
   window.setTimeout(() => elements.toast.classList.remove('show'), 2200);
 }
 
+function setAuthMode(mode) {
+  state.authMode = mode;
+  const isRegistering = mode === 'register';
+  elements.authHeading.textContent = isRegistering ? 'Create your account.' : 'Welcome back.';
+  elements.authSubmit.textContent = isRegistering ? 'Create account' : 'Sign in';
+  elements.authSwitchCopy.textContent = isRegistering ? 'Already have an account?' : 'New to Study Planner?';
+  elements.authModeToggle.textContent = isRegistering ? 'Sign in' : 'Create an account';
+  elements.authPassword.autocomplete = isRegistering ? 'new-password' : 'current-password';
+  elements.authError.textContent = '';
+  elements.authError.classList.add('hidden');
+}
+
+elements.authModeToggle.addEventListener('click', () => {
+  setAuthMode(state.authMode === 'login' ? 'register' : 'login');
+});
+
+elements.authForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  elements.authError.textContent = '';
+  elements.authError.classList.add('hidden');
+  try {
+    const { user } = await apiRequest(`/api/auth/${state.authMode}`, {
+      method: 'POST',
+      body: JSON.stringify({
+        email: elements.authEmail.value,
+        password: elements.authPassword.value
+      })
+    });
+    elements.authForm.reset();
+    showPlanner(user);
+    await loadTasksForUser();
+  } catch (error) {
+    elements.authError.textContent = error.message;
+    elements.authError.classList.remove('hidden');
+  }
+});
+
+elements.logoutButton.addEventListener('click', async () => {
+  try {
+    await apiRequest('/api/auth/logout', { method: 'POST' });
+    showAuth();
+    setAuthMode('login');
+  } catch (error) {
+    if (error.status === 401) {
+      showAuth();
+      setAuthMode('login');
+      return;
+    }
+    showToast(`Could not sign out: ${error.message}`);
+  }
+});
+
 elements.form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const title = elements.title.value.trim();
@@ -395,4 +502,5 @@ elements.importTasks.addEventListener('change', async (event) => {
 
 setTheme(localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light');
 render();
-initializeTasks();
+setAuthMode('login');
+initializeApp();

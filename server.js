@@ -1,24 +1,154 @@
 const express = require('express');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const cookieParser = require('cookie-parser');
+const { rateLimit } = require('express-rate-limit');
+const { promisify } = require('node:util');
+const { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } = require('node:crypto');
 const { createDatabase } = require('./database');
 
 const PORT = process.env.PORT || 3001;
 const publicDir = path.join(__dirname, 'public');
 const priorities = new Set(['low', 'medium', 'high']);
 const durations = new Set([30, 60, 90, 120, 180]);
+const SESSION_COOKIE = 'study_planner_session';
+const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
+const scryptAsync = promisify(scrypt);
 
 function createApp(database) {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+  app.use(cookieParser());
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.static(publicDir));
 
   app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', app: 'study-planner' });
   });
 
-  app.get('/api/tasks', (req, res) => {
-    res.json(database.all());
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false
+  });
+
+  function hashSessionToken(token) {
+    return createHash('sha256').update(token).digest('hex');
+  }
+
+  function setSessionCookie(res, token) {
+    const secure = process.env.COOKIE_SECURE === 'true'
+      || (process.env.COOKIE_SECURE !== 'false' && process.env.NODE_ENV === 'production');
+    res.cookie(SESSION_COOKIE, token, {
+      httpOnly: true,
+      secure,
+      sameSite: 'strict',
+      path: '/',
+      maxAge: SESSION_DURATION_MS
+    });
+  }
+
+  async function createPasswordHash(password) {
+    const salt = randomBytes(16);
+    const hash = await scryptAsync(password, salt, 64);
+    return `scrypt$${salt.toString('hex')}$${Buffer.from(hash).toString('hex')}`;
+  }
+
+  async function verifyPassword(password, storedHash) {
+    const [algorithm, saltHex, hashHex] = storedHash.split('$');
+    if (algorithm !== 'scrypt' || !saltHex || !hashHex) return false;
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = Buffer.from(await scryptAsync(password, Buffer.from(saltHex, 'hex'), expected.length));
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  }
+
+  function issueSession(res, user) {
+    const token = randomBytes(32).toString('base64url');
+    database.createSession({
+      tokenHash: hashSessionToken(token),
+      userId: user.id,
+      expiresAt: new Date(Date.now() + SESSION_DURATION_MS).toISOString()
+    });
+    setSessionCookie(res, token);
+    res.json({ user });
+  }
+
+  function requireAuth(req, res, next) {
+    const token = req.cookies[SESSION_COOKIE];
+    if (!token) return res.status(401).json({ error: 'Sign in to continue.' });
+    const user = database.findSession(hashSessionToken(token));
+    if (!user) {
+      res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/' });
+      return res.status(401).json({ error: 'Session expired. Sign in again.' });
+    }
+    req.user = user;
+    req.sessionTokenHash = hashSessionToken(token);
+    next();
+  }
+
+  app.post('/api/auth/register', authLimiter, async (req, res, next) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Enter a valid email address.' });
+    }
+    if (password.length < 12 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be 12 to 128 characters long.' });
+    }
+
+    try {
+      const user = database.createUser({
+        id: randomUUID(),
+        email,
+        passwordHash: await createPasswordHash(password),
+        createdAt: new Date().toISOString()
+      });
+      if (!user) return res.status(409).json({ error: 'An account with this email already exists.' });
+      issueSession(res, user);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/auth/login', authLimiter, async (req, res, next) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!email || password.length > 128) return res.status(400).json({ error: 'Email and password are required.' });
+
+    try {
+      const user = database.findUserByEmail(email);
+      if (!user || !await verifyPassword(password, user.passwordHash)) {
+        return res.status(401).json({ error: 'Invalid email or password.' });
+      }
+      const { passwordHash, ...safeUser } = user;
+      issueSession(res, safeUser);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const token = req.cookies[SESSION_COOKIE];
+    const user = token ? database.findSession(hashSessionToken(token)) : null;
+    if (!user && token) {
+      res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/' });
+    }
+    res.json({ user: user || null });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    database.deleteSession(req.sessionTokenHash);
+    const secure = process.env.COOKIE_SECURE === 'true'
+      || (process.env.COOKIE_SECURE !== 'false' && process.env.NODE_ENV === 'production');
+    res.clearCookie(SESSION_COOKIE, { httpOnly: true, secure, sameSite: 'strict', path: '/' });
+    res.status(204).end();
+  });
+
+  app.get('/api/tasks', requireAuth, (req, res) => {
+    res.json(database.all(req.user.id));
   });
 
   function normalizeTask(body, existingTask) {
@@ -62,13 +192,13 @@ function createApp(database) {
     };
   }
 
-  app.post('/api/tasks', (req, res) => {
+  app.post('/api/tasks', requireAuth, (req, res) => {
     const result = normalizeTask(req.body);
     if (result.error) return res.status(400).json({ error: result.error });
-    res.status(201).json(database.create(result.task));
+    res.status(201).json(database.create(result.task, req.user.id));
   });
 
-  app.post('/api/tasks/import', (req, res) => {
+  app.post('/api/tasks/import', requireAuth, (req, res) => {
     if (!Array.isArray(req.body) || req.body.length > 5000) {
       return res.status(400).json({ error: 'Backup must be a task list containing at most 5,000 tasks.' });
     }
@@ -87,19 +217,41 @@ function createApp(database) {
       tasks.push({ ...result.task, id, createdAt });
     }
 
-    res.json(database.replaceAll(tasks));
+    res.json(database.replaceAll(req.user.id, tasks));
   });
 
-  app.put('/api/tasks/:id', (req, res) => {
-    const existingTask = database.get(req.params.id);
+  app.post('/api/tasks/migrate', requireAuth, (req, res) => {
+    if (!Array.isArray(req.body) || req.body.length > 5000) {
+      return res.status(400).json({ error: 'Legacy data must be a task list containing at most 5,000 tasks.' });
+    }
+
+    const ids = new Set();
+    const tasks = [];
+    for (const input of req.body) {
+      const result = normalizeTask(input);
+      if (result.error) return res.status(400).json({ error: result.error });
+      const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : result.task.id;
+      if (id.length > 100 || ids.has(id)) return res.status(400).json({ error: 'Task IDs must be unique and 100 characters or fewer.' });
+      ids.add(id);
+      const createdAt = typeof input.createdAt === 'string' && !Number.isNaN(Date.parse(input.createdAt))
+        ? new Date(input.createdAt).toISOString()
+        : result.task.createdAt;
+      tasks.push({ ...result.task, id, createdAt });
+    }
+
+    res.json(database.mergeTasks(req.user.id, tasks));
+  });
+
+  app.put('/api/tasks/:id', requireAuth, (req, res) => {
+    const existingTask = database.get(req.params.id, req.user.id);
     if (!existingTask) return res.status(404).json({ error: 'Task not found.' });
     const result = normalizeTask(req.body, existingTask);
     if (result.error) return res.status(400).json({ error: result.error });
-    res.json(database.update(result.task));
+    res.json(database.update(result.task, req.user.id));
   });
 
-  app.delete('/api/tasks/:id', (req, res) => {
-    if (!database.delete(req.params.id)) return res.status(404).json({ error: 'Task not found.' });
+  app.delete('/api/tasks/:id', requireAuth, (req, res) => {
+    if (!database.delete(req.params.id, req.user.id)) return res.status(404).json({ error: 'Task not found.' });
     res.status(204).end();
   });
 

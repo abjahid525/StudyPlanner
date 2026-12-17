@@ -11,14 +11,40 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <main class="app-shell">
+  <section id="auth-panel" class="auth-panel">
+    <a class="brand auth-brand" href="/" aria-label="Study Planner home">
+      <span class="brand-mark">SP</span>
+      <span>Study Planner</span>
+    </a>
+    <div class="auth-card">
+      <p class="eyebrow">YOUR PRIVATE STUDY SPACE</p>
+      <h1 id="auth-heading">Welcome back.</h1>
+      <p class="auth-copy">Sign in to keep your study plan synced to your account.</p>
+      <form id="auth-form" class="auth-form">
+        <label class="field">
+          <span>Email</span>
+          <input id="auth-email" type="email" autocomplete="email" maxlength="254" placeholder="you@example.com" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="auth-password" type="password" autocomplete="current-password" minlength="12" maxlength="128" placeholder="At least 12 characters" required />
+        </label>
+        <button id="auth-submit" class="primary-button" type="submit">Sign in</button>
+      </form>
+      <p id="auth-error" class="auth-error hidden" role="alert"></p>
+      <p class="auth-switch-prompt"><span id="auth-switch-copy">New to Study Planner?</span> <button id="auth-mode-toggle" class="text-button" type="button">Create an account</button></p>
+    </div>
+  </section>
+
+  <main id="app-shell" class="app-shell hidden">
     <header class="topbar">
       <a class="brand" href="/" aria-label="Study Planner home">
         <span class="brand-mark">SP</span>
         <span>Study Planner</span>
       </a>
       <div class="topbar-actions">
-        <span class="storage-note"><span class="status-dot"></span>Saved locally</span>
+        <span id="current-user" class="storage-note"></span>
+        <button id="logout-button" class="theme-button" type="button">Sign out</button>
         <button id="theme-toggle" class="theme-button" type="button" aria-label="Switch to dark theme">Dark mode</button>
       </div>
     </header>
