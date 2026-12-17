@@ -1,9 +1,12 @@
 const STORAGE_KEY = 'study-planner-tasks-v1';
 const THEME_KEY = 'study-planner-theme-v1';
+const MIGRATION_KEY = 'study-planner-api-migrated-v1';
 const PRIORITY_ORDER = { high: 0, medium: 1, low: 2 };
 
 const state = {
-  tasks: loadTasks(),
+  tasks: [],
+  loading: true,
+  loadError: false,
   filter: 'all',
   search: '',
   subject: 'all',
@@ -49,7 +52,7 @@ function loadTasks() {
         dueDate: typeof task.dueDate === 'string' ? task.dueDate : '',
         priority: ['low', 'medium', 'high'].includes(task.priority) ? task.priority : 'medium',
         subject: typeof task.subject === 'string' ? task.subject : 'general',
-        duration: Number.isFinite(Number(task.duration)) ? Number(task.duration) : 60,
+        duration: [30, 60, 90, 120, 180].includes(Number(task.duration)) ? Number(task.duration) : 60,
         completed: task.completed === true,
         createdAt: typeof task.createdAt === 'string' ? task.createdAt : new Date().toISOString()
       }))
@@ -59,12 +62,42 @@ function loadTasks() {
   }
 }
 
-function saveTasks() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tasks));
+async function apiRequest(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...options.headers }
+  });
+  if (response.status === 204) return null;
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
+  return result;
 }
 
-function createId() {
-  return window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+async function initializeTasks() {
+  try {
+    let tasks = await apiRequest('/api/tasks');
+    if (!localStorage.getItem(MIGRATION_KEY)) {
+      if (tasks.length === 0) {
+        const legacyTasks = loadTasks();
+        if (legacyTasks.length > 0) {
+          tasks = await apiRequest('/api/tasks/import', {
+            method: 'POST',
+            body: JSON.stringify(legacyTasks)
+          });
+        }
+      }
+      localStorage.setItem(MIGRATION_KEY, 'true');
+      localStorage.removeItem(STORAGE_KEY);
+    }
+    state.tasks = tasks;
+    state.loadError = false;
+  } catch (error) {
+    state.loadError = true;
+    showToast(`Could not load tasks: ${error.message}`);
+  } finally {
+    state.loading = false;
+    render();
+  }
 }
 
 function formatDueDate(value) {
@@ -141,8 +174,14 @@ function render() {
   elements.emptyState.classList.toggle('hidden', hasVisibleTasks);
   if (!hasVisibleTasks) {
     const hasTasks = state.tasks.length > 0;
-    elements.emptyTitle.textContent = hasTasks ? 'No matching tasks' : 'No tasks yet';
-    elements.emptyCopy.textContent = hasTasks ? 'Try another search or filter.' : 'Add your first study task to get started.';
+    elements.emptyTitle.textContent = state.loading ? 'Loading tasks...' : state.loadError ? 'Tasks are unavailable' : hasTasks ? 'No matching tasks' : 'No tasks yet';
+    elements.emptyCopy.textContent = state.loading
+      ? 'Connecting to your Study Planner database.'
+      : state.loadError
+        ? 'Check that the server is running, then refresh this page.'
+        : hasTasks
+          ? 'Try another search or filter.'
+          : 'Add your first study task to get started.';
   }
 }
 
@@ -222,7 +261,7 @@ function showToast(message) {
   window.setTimeout(() => elements.toast.classList.remove('show'), 2200);
 }
 
-elements.form.addEventListener('submit', (event) => {
+elements.form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const title = elements.title.value.trim();
   if (!title) {
@@ -231,17 +270,31 @@ elements.form.addEventListener('submit', (event) => {
     return;
   }
   const existingId = elements.taskId.value;
-  if (existingId) {
-    const task = state.tasks.find((item) => item.id === existingId);
-    Object.assign(task, { title, description: elements.description.value.trim(), dueDate: elements.dueDate.value, priority: elements.priority.value, subject: elements.subject.value, duration: Number(elements.duration.value) });
-    showToast('Task updated');
-  } else {
-    state.tasks.unshift({ id: createId(), title, description: elements.description.value.trim(), dueDate: elements.dueDate.value, priority: elements.priority.value, subject: elements.subject.value, duration: Number(elements.duration.value), completed: false, createdAt: new Date().toISOString() });
-    showToast('Task added');
+  const payload = {
+    title,
+    description: elements.description.value.trim(),
+    dueDate: elements.dueDate.value,
+    priority: elements.priority.value,
+    subject: elements.subject.value,
+    duration: Number(elements.duration.value),
+    completed: existingId ? state.tasks.find((task) => task.id === existingId).completed : false
+  };
+  try {
+    const savedTask = existingId
+      ? await apiRequest(`/api/tasks/${encodeURIComponent(existingId)}`, { method: 'PUT', body: JSON.stringify(payload) })
+      : await apiRequest('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+    if (existingId) {
+      state.tasks = state.tasks.map((task) => task.id === savedTask.id ? savedTask : task);
+      showToast('Task updated');
+    } else {
+      state.tasks.unshift(savedTask);
+      showToast('Task added');
+    }
+    resetForm();
+    render();
+  } catch (error) {
+    showToast(`Could not save task: ${error.message}`);
   }
-  saveTasks();
-  resetForm();
-  render();
 });
 
 elements.cancelEdit.addEventListener('click', resetForm);
@@ -261,16 +314,23 @@ document.querySelectorAll('.filter-tab').forEach((button) => {
   });
 });
 
-elements.taskList.addEventListener('click', (event) => {
+elements.taskList.addEventListener('click', async (event) => {
   const action = event.target.dataset.action;
   const item = event.target.closest('.task-item');
   if (!action || !item) return;
   const task = state.tasks.find((entry) => entry.id === item.dataset.id);
   if (!task) return;
   if (action === 'complete') {
-    task.completed = !task.completed;
-    saveTasks();
-    render();
+    try {
+      const updatedTask = await apiRequest(`/api/tasks/${encodeURIComponent(task.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ ...task, completed: !task.completed })
+      });
+      state.tasks = state.tasks.map((entry) => entry.id === updatedTask.id ? updatedTask : entry);
+      render();
+    } catch (error) {
+      showToast(`Could not update task: ${error.message}`);
+    }
     return;
   }
   if (action === 'edit') {
@@ -279,10 +339,14 @@ elements.taskList.addEventListener('click', (event) => {
   }
   if (action === 'delete') {
     if (!window.confirm(`Delete "${task.title}"?`)) return;
-    state.tasks = state.tasks.filter((entry) => entry.id !== task.id);
-    saveTasks();
-    render();
-    showToast('Task deleted');
+    try {
+      await apiRequest(`/api/tasks/${encodeURIComponent(task.id)}`, { method: 'DELETE' });
+      state.tasks = state.tasks.filter((entry) => entry.id !== task.id);
+      render();
+      showToast('Task deleted');
+    } catch (error) {
+      showToast(`Could not delete task: ${error.message}`);
+    }
   }
 });
 
@@ -316,12 +380,14 @@ elements.importTasks.addEventListener('change', async (event) => {
   try {
     const imported = JSON.parse(await file.text());
     if (!Array.isArray(imported)) throw new Error('Backup must contain a task list.');
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(imported));
-    state.tasks = loadTasks();
+    state.tasks = await apiRequest('/api/tasks/import', {
+      method: 'POST',
+      body: JSON.stringify(imported)
+    });
     render();
     showToast('Backup imported');
-  } catch {
-    showToast('Could not import that backup');
+  } catch (error) {
+    showToast(`Could not import backup: ${error.message}`);
   } finally {
     event.target.value = '';
   }
@@ -329,3 +395,4 @@ elements.importTasks.addEventListener('change', async (event) => {
 
 setTheme(localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light');
 render();
+initializeTasks();

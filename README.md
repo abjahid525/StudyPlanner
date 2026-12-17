@@ -1,6 +1,6 @@
 # Study Planner
 
-Study Planner is a focused task management app for organizing study goals. The current version uses a lightweight Express server to serve a responsive frontend and browser `localStorage` for persistence.
+Study Planner is a focused task management app for organizing study goals. An Express API stores tasks in SQLite, while browser `localStorage` keeps the theme preference and supports one-time migration of older local tasks.
 
 [![Study Planner CI](https://github.com/abjahid525/StudyPlanner/actions/workflows/ci.yml/badge.svg)](https://github.com/abjahid525/StudyPlanner/actions/workflows/ci.yml)
 
@@ -22,13 +22,16 @@ Study Planner is a focused task management app for organizing study goals. The c
 - Export and import JSON backups
 - Switch between light and dark themes
 - Browser-local persistence with `localStorage`
-- Express health endpoint and automated smoke test
+- SQLite-backed task API with create, read, update, and delete operations
+- One-time migration of existing browser tasks into SQLite
+- Express health endpoint and automated API/database tests
 
 ## Technology
 
 - HTML, CSS, and vanilla JavaScript
 - Node.js and Express
-- Browser `localStorage`
+- SQLite via the portable `sql.js` WebAssembly runtime
+- Browser `localStorage` for theme preference and legacy task migration
 - GitHub Actions
 
 ## Run locally
@@ -56,8 +59,8 @@ Run the same smoke test used by GitHub Actions:
 npm test
 ```
 
-The test starts the server on an isolated local port, verifies that `/api/health` returns the expected application status, and confirms that the frontend loads.
+The tests start the API on an isolated local port, verify health and frontend delivery, exercise task CRUD and import validation, and confirm data survives closing and reopening the SQLite database.
 
 ## Data and limitations
 
-Tasks and theme preferences are stored only in the current browser's `localStorage`. JSON export/import provides a manual backup, but data is not synchronized between browsers or devices, and clearing browser data removes it. A future version can add authenticated accounts and a database-backed API.
+Tasks are stored in the local SQLite file at `data/study-planner.sqlite`; theme preferences remain in the current browser. JSON export/import provides a manual task backup. The app does not yet have accounts or multi-user access, so the local database is shared by this running instance.
